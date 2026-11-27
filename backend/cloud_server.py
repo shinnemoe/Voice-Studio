@@ -95,6 +95,7 @@ SILENCE_GAP = 0.3
 # ─── In-memory job store ──────────────────────────────────────────────────
 _jobs: dict[str, dict] = {}
 _jobs_lock = threading.Lock()
+_gpu_lock = threading.Lock()
 
 # Clean up old jobs after 10 minutes
 _JOB_TTL = 600
@@ -357,6 +358,12 @@ def _run_generation(job_id: str, chunks: list[str], ref_path: str, style_desc: s
             chunk_dir.mkdir(parents=True, exist_ok=True)
 
         for i, chunk in enumerate(chunks):
+            with _jobs_lock:
+                if _jobs.get(job_id, {}).get("cancelled"):
+                    _jobs[job_id]["status"] = "cancelled"
+                    shutil.rmtree(str(chunk_dir), ignore_errors=True)
+                    return
+
             is_last = (i == len(chunks) - 1)
             formatted = _format_chunk_for_tts(chunk, style_desc, is_last=is_last)
 
@@ -379,12 +386,19 @@ def _run_generation(job_id: str, chunks: list[str], ref_path: str, style_desc: s
             gen_params.setdefault("max_len", chunk_max_len)
 
             # Pristine Voice Cloning: reference_wav_path isolates timbre without repeating reference words
-            wav = _model.generate(
-                text=formatted,
-                reference_wav_path=ref_path,
-                retry_badcase=True,
-                **gen_params,
-            )
+            # Serialize GPU inference so cancelled/overlapping jobs never corrupt shared KV-cache
+            with _gpu_lock:
+                with _jobs_lock:
+                    if _jobs.get(job_id, {}).get("cancelled"):
+                        _jobs[job_id]["status"] = "cancelled"
+                        shutil.rmtree(str(chunk_dir), ignore_errors=True)
+                        return
+                wav = _model.generate(
+                    text=formatted,
+                    reference_wav_path=ref_path,
+                    retry_badcase=True,
+                    **gen_params,
+                )
 
             if sample_rate is None:
                 sample_rate = _model.tts_model.sample_rate
@@ -435,10 +449,15 @@ def _run_generation(job_id: str, chunks: list[str], ref_path: str, style_desc: s
             _do_combine(job_id, all_wavs, sample_rate)
 
     except Exception as e:
+        global _status, _status_detail
+        err_msg = str(e)
+        if "device-side assert" in err_msg or "CUDA error" in err_msg:
+            _status = "error"
+            _status_detail = "CUDA kernel crashed — restart required"
         with _jobs_lock:
             if job_id in _jobs:
                 _jobs[job_id]["status"] = "error"
-                _jobs[job_id]["error"] = str(e)
+                _jobs[job_id]["error"] = err_msg
     finally:
         for f in temp_files:
             Path(f).unlink(missing_ok=True)
@@ -599,6 +618,29 @@ async def mark_chunks_fetched(job_id: str):
     return {"ok": True}
 
 
+@app.post("/cancel/{job_id}")
+async def cancel_job(job_id: str):
+    """Cancel an in-progress generation job cleanly."""
+    with _jobs_lock:
+        job = _jobs.get(job_id)
+        if not job:
+            return {"ok": True, "detail": "Job already finished or expired"}
+        job["cancelled"] = True
+        if job["status"] == "processing":
+            job["status"] = "cancelled"
+    return {"ok": True, "job_id": job_id, "status": "cancelled"}
+
+
+@app.post("/restart")
+async def restart_server():
+    """Terminate worker process so Modal / supervisor spins up a clean CUDA container."""
+    def _exit_soon():
+        time.sleep(0.3)
+        os._exit(1)
+    threading.Thread(target=_exit_soon, daemon=True).start()
+    return {"ok": True, "detail": "Server restarting..."}
+
+
 @app.post("/tts")
 async def text_to_speech(
     text: str = Form(...),
@@ -623,7 +665,8 @@ async def text_to_speech(
     try:
         chunk_max_len = min(max(int(len(formatted_text) * 3.5), 180), 600)
         quality_params.setdefault("max_len", chunk_max_len)
-        wav = _model.generate(text=formatted_text, retry_badcase=True, **quality_params)
+        with _gpu_lock:
+            wav = _model.generate(text=formatted_text, retry_badcase=True, **quality_params)
         timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         out_path = OUTPUT_DIR / f"tts-{timestamp}.wav"
         sf.write(str(out_path), wav, _model.tts_model.sample_rate)
